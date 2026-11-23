@@ -2290,55 +2290,130 @@ async function ensureSpotifyAccountIdentity(connection_id, access_token, connect
 }
 
 
-async function getAccessTokenFromConnection(connection_id) {
+async function readSpotifyConnectionTokenRow(connection_id) {
   const r = await sb(
     `/rest/v1/spotify_connections?select=refresh_token_enc,access_token_enc,access_expires_at,is_active,disabled_at,spotify_account_id&limit=1` +
     `&id=eq.${encodeURIComponent(connection_id)}`
   );
-  const arr = await r.json();
-  const connection = arr?.[0];
+  const arr = r.ok ? await r.json().catch(() => []) : [];
+  return arr?.[0] || null;
+}
+
+function tryDecryptFreshAccessToken(connection, minRemainingMs = 5 * 60 * 1000) {
+  const expiresAt = connection?.access_expires_at ? Date.parse(connection.access_expires_at) : 0;
+  if (!connection?.access_token_enc || !Number.isFinite(expiresAt) || expiresAt - Date.now() <= minRemainingMs) {
+    return null;
+  }
+  try {
+    return decryptToken(connection.access_token_enc);
+  } catch {
+    // Fall through to a refresh when an older token used another encryption key.
+    return null;
+  }
+}
+
+async function getAccessTokenFromConnection(connection_id) {
+  const connection = await readSpotifyConnectionTokenRow(connection_id);
   if (!connection) throw new Error("spotify_connection_not_found");
   if (connection.is_active === false || connection.disabled_at) {
     throw new Error(`spotify_reconnect_required:${connection_id}`);
   }
-  const expiresAt = connection?.access_expires_at ? Date.parse(connection.access_expires_at) : 0;
-  if (connection?.access_token_enc && Number.isFinite(expiresAt) && expiresAt - Date.now() > 5 * 60 * 1000) {
-    try {
-      const accessToken = decryptToken(connection.access_token_enc);
-      await ensureSpotifyAccountIdentity(connection_id, accessToken, connection);
-      return accessToken;
-    } catch {
-      // Fall through to a refresh when an older token used another encryption key.
+  const cachedFast = tryDecryptFreshAccessToken(connection, 5 * 60 * 1000);
+  if (cachedFast) {
+    await ensureSpotifyAccountIdentity(connection_id, cachedFast, connection);
+    return cachedFast;
+  }
+
+  // Serialize token refreshes per Spotify connection so parallel requests
+  // cannot race on a rotated refresh_token and falsely trigger reconnect.
+  const lockKey = `spotify-refresh:${connection_id}`;
+  const lockOwner = workerId("spotify-refresh");
+  let lockAcquired = false;
+
+  for (let waitAttempt = 0; waitAttempt < 8; waitAttempt += 1) {
+    const lock = await acquireSyncLock(lockKey, {
+      scope_type: "connection",
+      scope_id: connection_id,
+      owner: lockOwner,
+      ttl_seconds: 30,
+      metadata: { source: "token_refresh" },
+    });
+    if (lock.ok) {
+      lockAcquired = true;
+      break;
+    }
+    await sleep(400);
+    const polled = await readSpotifyConnectionTokenRow(connection_id);
+    if (!polled) throw new Error("spotify_connection_not_found");
+    if (polled.is_active === false || polled.disabled_at) {
+      throw new Error(`spotify_reconnect_required:${connection_id}`);
+    }
+    const polledToken = tryDecryptFreshAccessToken(polled, 60 * 1000);
+    if (polledToken) {
+      await ensureSpotifyAccountIdentity(connection_id, polledToken, polled);
+      return polledToken;
     }
   }
 
-  const enc = connection?.refresh_token_enc;
-  if (!enc) throw new Error("no refresh token on connection");
-  const refresh_token = decryptToken(enc);
-  const creds = await getSpotifyAppCredentialsForConnection(connection_id);
-  let t;
   try {
-    t = await refreshAccessToken(refresh_token, creds);
-  } catch (error) {
-    if (isSpotifyRefreshTokenRevokedError(error)) {
-      await requireSpotifyReconnect(connection_id);
+    // Double-check DB after acquiring lock (or wait fallback) before calling Spotify.
+    const latest = await readSpotifyConnectionTokenRow(connection_id);
+    if (!latest) throw new Error("spotify_connection_not_found");
+    if (latest.is_active === false || latest.disabled_at) {
       throw new Error(`spotify_reconnect_required:${connection_id}`);
     }
-    throw error;
+    const cachedAfterLock = tryDecryptFreshAccessToken(latest, 5 * 60 * 1000);
+    if (cachedAfterLock) {
+      await ensureSpotifyAccountIdentity(connection_id, cachedAfterLock, latest);
+      return cachedAfterLock;
+    }
+
+    const enc = latest?.refresh_token_enc;
+    if (!enc) throw new Error("no refresh token on connection");
+    const refresh_token = decryptToken(enc);
+    const creds = await getSpotifyAppCredentialsForConnection(connection_id);
+    let t;
+    try {
+      t = await refreshAccessToken(refresh_token, creds);
+    } catch (error) {
+      if (isSpotifyRefreshTokenRevokedError(error)) {
+        // Re-check DB before deactivating: another concurrent request may have
+        // already rotated the refresh_token and saved a fresh access_token.
+        const afterErr = await readSpotifyConnectionTokenRow(connection_id);
+        const recoveredToken = tryDecryptFreshAccessToken(afterErr, 60 * 1000);
+        if (recoveredToken) {
+          await ensureSpotifyAccountIdentity(connection_id, recoveredToken, afterErr);
+          return recoveredToken;
+        }
+        if (afterErr?.refresh_token_enc && afterErr.refresh_token_enc !== enc) {
+          const retryToken = await refreshAccessToken(decryptToken(afterErr.refresh_token_enc), creds);
+          t = retryToken;
+        } else {
+          await requireSpotifyReconnect(connection_id);
+          throw new Error(`spotify_reconnect_required:${connection_id}`);
+        }
+      } else {
+        throw error;
+      }
+    }
+    const patch = {
+      access_token_enc: encToken(t.access_token),
+      access_expires_at: new Date(Date.now() + (Number(t.expires_in) || 3600) * 1000).toISOString(),
+      updated_at: new Date().toISOString(),
+      ...(t.refresh_token ? { refresh_token_enc: encToken(t.refresh_token) } : {}),
+    };
+    await sb(`/rest/v1/spotify_connections?id=eq.${encodeURIComponent(connection_id)}`, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify(patch),
+    });
+    await ensureSpotifyAccountIdentity(connection_id, t.access_token, latest);
+    return t.access_token;
+  } finally {
+    if (lockAcquired) {
+      await releaseSyncLock(lockKey, lockOwner);
+    }
   }
-  const patch = {
-    access_token_enc: encToken(t.access_token),
-    access_expires_at: new Date(Date.now() + (Number(t.expires_in) || 3600) * 1000).toISOString(),
-    updated_at: new Date().toISOString(),
-    ...(t.refresh_token ? { refresh_token_enc: encToken(t.refresh_token) } : {}),
-  };
-  await sb(`/rest/v1/spotify_connections?id=eq.${encodeURIComponent(connection_id)}`, {
-    method: "PATCH",
-    headers: { Prefer: "return=minimal" },
-    body: JSON.stringify(patch),
-  });
-  await ensureSpotifyAccountIdentity(connection_id, t.access_token, connection);
-  return t.access_token;
 }
 
 async function fetchSpotifyPlaylistSnapshot(playlist, access_token, knownMeta = null) {
@@ -2759,24 +2834,6 @@ async function fetchText(url, init={}, timeoutMs=20000) {
     const t = await r.text();
     return { r, text: t };
   } finally { clear(); }
-}
-
-async function refreshAccessTokenDirect(refresh_token, credentials) {
-  const response = await fetch("https://accounts.spotify.com/api/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token,
-      client_id: credentials.client_id,
-      client_secret: credentials.client_secret,
-    }),
-  });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok || !payload?.access_token) {
-    throw new Error(`spotify_refresh_failed_${response.status}`);
-  }
-  return payload.access_token;
 }
 
 async function setConnectionCooldown(connection_id, seconds) {
